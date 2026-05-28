@@ -45,6 +45,12 @@ namespace gpsd_client
       this->get_parameter_or("frame_id", frame_id_, frame_id_);
       this->get_parameter_or("publish_rate", publish_rate_, publish_rate_);
 
+      if (publish_rate_ <= 0)
+      {
+        RCLCPP_WARN(this->get_logger(),
+          "publish_rate must be positive (got %d); defaulting to 1 Hz", publish_rate_);
+        publish_rate_ = 1;
+      }
       publish_period_ms = std::chrono::milliseconds{(int)(1000 / publish_rate_)};
 
       std::string host = "localhost";
@@ -175,30 +181,43 @@ namespace gpsd_client
         status.satellite_visible_snr[i] = p->ss[i];
 #endif
       }
-#if GPSD_API_MAJOR_VERSION >= 10
-#ifdef STATUS_FIX
-      if (((p->fix.mode == MODE_2D) || (p->fix.mode == MODE_3D)) && !(check_fix_by_variance_ && std::isnan(p->fix.epx)))
-#else
-      if (((p->fix.mode == MODE_2D) || (p->fix.mode == MODE_3D)) && !(check_fix_by_variance_ && std::isnan(p->fix.epx)))
-#endif
-#else
-      if (((p->fix.mode == MODE_2D) || (p->fix.mode == MODE_3D)) && !(check_fix_by_variance_ && std::isnan(p->fix.epx)))
-#endif
+      if (((p->fix.mode == MODE_2D) || (p->fix.mode == MODE_3D)) &&
+          !(check_fix_by_variance_ && std::isnan(p->fix.epx)))
       {
-        status.status = 0; // FIXME: gpsmm puts its constants in the global
-        // namespace, so `GPSStatus::STATUS_FIX' is illegal.
+        // FIXME: gpsmm puts its constants in the global namespace, so we
+        // must spell out the gps_msgs/GPSStatus integer values rather than
+        // use GPSStatus::STATUS_* enum names.
+        status.status = 0;  // STATUS_FIX
 
-// STATUS_DGPS_FIX was removed in API version 6 but re-added afterward
-#if GPSD_API_MAJOR_VERSION != 6
+        // Augmentation / RTK detail. gpsd >= 10 reports an enumerated
+        // status word (mutually exclusive values); older APIs only had
+        // STATUS_DGPS_FIX as a bit-checkable flag.
 #if GPSD_API_MAJOR_VERSION >= 10
-#ifdef STATUS_DGPS_FIX
-      if (p->fix.status & STATUS_DGPS_FIX)
-#else
-      if (p->fix.status & STATUS_DGPS)
-#endif
-#else
-      if (p->status & STATUS_DGPS_FIX)
-#endif
+        switch (p->fix.status)
+        {
+#  ifdef STATUS_DGPS_FIX
+          case STATUS_DGPS_FIX:
+#  else
+          case STATUS_DGPS:
+#  endif
+            status.status = 18;  // STATUS_DGPS_FIX
+            break;
+#  ifdef STATUS_RTK_FIX
+          case STATUS_RTK_FIX:
+            status.status = 19;  // STATUS_RTK_FIX
+            break;
+#  endif
+#  ifdef STATUS_RTK_FLT
+          case STATUS_RTK_FLT:
+            status.status = 20;  // STATUS_RTK_FLOAT
+            break;
+#  endif
+        }
+#elif GPSD_API_MAJOR_VERSION != 6
+        if (p->status & STATUS_DGPS_FIX)
+        {
+          status.status = 18;  // STATUS_DGPS_FIX
+        }
 #endif
 
 #if GPSD_API_MAJOR_VERSION >= 9
@@ -310,9 +329,45 @@ namespace gpsd_client
           fix->status.status = 2; // NavSatStatus::STATUS_GBAS_FIX;
           break;
 #endif
+// RTK fix/float aren't in sensor_msgs/NavSatStatus, so we overload status
+// with the gps_msgs/GPSStatus integers (19/20) so downstream consumers can
+// distinguish them. NavSatStatus.status is int8, which holds them fine.
+#if GPSD_API_MAJOR_VERSION >= 10
+#  ifdef STATUS_RTK_FIX
+        case STATUS_RTK_FIX:
+          fix->status.status = 19; // gps_msgs::GPSStatus::STATUS_RTK_FIX
+          break;
+#  endif
+#  ifdef STATUS_RTK_FLT
+        case STATUS_RTK_FLT:
+          fix->status.status = 20; // gps_msgs::GPSStatus::STATUS_RTK_FLOAT
+          break;
+#  endif
+#endif
       }
 
-      fix->status.service = sensor_msgs::msg::NavSatStatus::SERVICE_GPS;
+      // Derive service bitmask from the constellations actually contributing
+      // to the solution. skyview[i].gnssid is only available for API > 5.
+      uint16_t service_bits = 0;
+#if GPSD_API_MAJOR_VERSION > 5
+      for (int i = 0; i < SATS_VISIBLE; ++i)
+      {
+        if (!p->skyview[i].used) continue;
+        switch (p->skyview[i].gnssid)
+        {
+          case 0:  service_bits |= sensor_msgs::msg::NavSatStatus::SERVICE_GPS;     break;
+          case 2:  service_bits |= sensor_msgs::msg::NavSatStatus::SERVICE_GALILEO; break;
+          case 3:  service_bits |= sensor_msgs::msg::NavSatStatus::SERVICE_COMPASS; break; // BeiDou
+          case 6:  service_bits |= sensor_msgs::msg::NavSatStatus::SERVICE_GLONASS; break;
+          default: break; // 1=SBAS, 4=IMES, 5=QZSS, 7=NavIC have no NavSatStatus bit
+        }
+      }
+#endif
+      if (service_bits == 0)
+      {
+        service_bits = sensor_msgs::msg::NavSatStatus::SERVICE_GPS;
+      }
+      fix->status.service = service_bits;
 
       fix->latitude = p->fix.latitude;
       fix->longitude = p->fix.longitude;
